@@ -3,6 +3,12 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const { google } = require("googleapis");
+const {
+  contarRegistrosPorTabela,
+  buscarContagemUltimoBackupSucesso,
+  compararComAnterior,
+  registrarBackup,
+} = require("./backupLogsService");
 
 /**
  * Backup do PostgreSQL (canario) com upload para o Google Drive.
@@ -12,14 +18,16 @@ const { google } = require("googleapis");
  * 2. Envia o arquivo para uma pasta no Google Drive
  * 3. Remove o arquivo local após upload bem-sucedido
  * 4. Aplica retenção: apaga backups no Drive mais antigos que BACKUP_RETENTION_DIAS
+ * 5. Conta as linhas de todas as tabelas (snapshot pós-dump), compara com o
+ *    último backup bem-sucedido e grava tudo em backup_logs
  *
  * Configuração via variáveis de ambiente:
- * - DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME → conexão usada pelo pg_dump
+ * - DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME → conexão usada pelo pg_dump e pela contagem
  * - PG_DUMP_PATH → caminho completo do pg_dump, se não estiver no PATH
  * - GOOGLE_OAUTH_CLIENT_ID / GOOGLE_OAUTH_CLIENT_SECRET / GOOGLE_OAUTH_REFRESH_TOKEN
  *   → autenticação Drive via conta pessoal (recomendado, ver scripts/googleOAuthSetup.js)
- * - GOOGLE_SERVICE_ACCOUNT_KEY_JSON / GOOGLE_SERVICE_ACCOUNT_KEY_FILE
- *   → alternativa via Service Account (só funciona com Shared Drive/Workspace)
+ * - GOOGLE_SERVICE_ACCOUNT_KEY_JSON → alternativa via Service Account, JSON em uma linha só
+ *   (só funciona se a pasta destino for uma Shared Drive do Workspace)
  * - GOOGLE_DRIVE_BACKUP_FOLDER_ID → ID da pasta no Drive onde os backups serão salvos
  * - BACKUP_RETENTION_DIAS → dias de retenção no Drive (padrão: 30)
  */
@@ -67,23 +75,12 @@ function executarPgDump(destino) {
   });
 }
 
-function obterCredenciaisServiceAccount() {
-  if (process.env.GOOGLE_SERVICE_ACCOUNT_KEY_JSON) {
-    return JSON.parse(process.env.GOOGLE_SERVICE_ACCOUNT_KEY_JSON);
-  }
-  if (process.env.GOOGLE_SERVICE_ACCOUNT_KEY_FILE) {
-    const conteudo = fs.readFileSync(process.env.GOOGLE_SERVICE_ACCOUNT_KEY_FILE, "utf8");
-    return JSON.parse(conteudo);
-  }
-  return null;
-}
-
 /**
  * Monta o cliente autenticado do Drive.
  * Prioriza OAuth com conta pessoal (GOOGLE_OAUTH_*) — necessário porque service
  * accounts não têm quota própria de armazenamento em pastas normais do Drive
- * (só funcionam com Shared Drive/Workspace). Cai para Service Account se OAuth
- * não estiver configurado.
+ * (só funcionam com Shared Drive/Workspace). Cai para Service Account (via
+ * GOOGLE_SERVICE_ACCOUNT_KEY_JSON) se OAuth não estiver configurado.
  */
 function obterClienteDrive() {
   if (process.env.GOOGLE_OAUTH_REFRESH_TOKEN) {
@@ -96,17 +93,18 @@ function obterClienteDrive() {
     return google.drive({ version: "v3", auth: oAuth2Client });
   }
 
-  const credenciais = obterCredenciaisServiceAccount();
-  if (!credenciais) {
-    throw new Error(
-      "Credenciais do Google não configuradas (defina GOOGLE_OAUTH_REFRESH_TOKEN, ou GOOGLE_SERVICE_ACCOUNT_KEY_JSON/FILE)"
-    );
+  if (process.env.GOOGLE_SERVICE_ACCOUNT_KEY_JSON) {
+    const credenciais = JSON.parse(process.env.GOOGLE_SERVICE_ACCOUNT_KEY_JSON);
+    const auth = new google.auth.GoogleAuth({
+      credentials: credenciais,
+      scopes: ["https://www.googleapis.com/auth/drive.file"],
+    });
+    return google.drive({ version: "v3", auth });
   }
-  const auth = new google.auth.GoogleAuth({
-    credentials: credenciais,
-    scopes: ["https://www.googleapis.com/auth/drive.file"],
-  });
-  return google.drive({ version: "v3", auth });
+
+  throw new Error(
+    "Credenciais do Google não configuradas (defina GOOGLE_OAUTH_REFRESH_TOKEN, ou GOOGLE_SERVICE_ACCOUNT_KEY_JSON)"
+  );
 }
 
 async function uploadParaDrive(caminhoLocal, nomeArquivo) {
@@ -158,39 +156,88 @@ async function aplicarRetencao() {
 }
 
 /**
- * Executa o backup completo: dump → upload → limpeza local → retenção.
- * @returns {Promise<{arquivo: string, driveFileId: string, tamanhoBytes: number}>}
+ * Executa o backup completo: dump → upload → limpeza local → retenção →
+ * contagem de linhas por tabela → comparação com o backup anterior → log.
+ * @returns {Promise<object>}
  */
 async function executarBackupCompleto() {
+  const iniciadoEm = new Date();
   const nomeArquivo = montarNomeArquivo();
   const caminhoTemp = path.join(os.tmpdir(), nomeArquivo);
 
-  console.log(`🗄️ Gerando dump do banco em ${caminhoTemp}...`);
-  await executarPgDump(caminhoTemp);
-
-  const tamanhoBytes = fs.statSync(caminhoTemp).size;
-  console.log(`📦 Dump gerado (${(tamanhoBytes / 1024 / 1024).toFixed(2)} MB). Enviando para o Google Drive...`);
-
-  let arquivoDrive;
   try {
-    arquivoDrive = await uploadParaDrive(caminhoTemp, nomeArquivo);
+    console.log(`🗄️ Gerando dump do banco em ${caminhoTemp}...`);
+    await executarPgDump(caminhoTemp);
+
+    const tamanhoBytes = fs.statSync(caminhoTemp).size;
+    console.log(`📦 Dump gerado (${(tamanhoBytes / 1024 / 1024).toFixed(2)} MB). Enviando para o Google Drive...`);
+
+    let arquivoDrive;
+    try {
+      arquivoDrive = await uploadParaDrive(caminhoTemp, nomeArquivo);
+    } catch (err) {
+      console.error(`❌ Upload falhou, dump local mantido em ${caminhoTemp} para retry manual`);
+      throw err;
+    }
+
+    fs.unlinkSync(caminhoTemp);
+    console.log(`✅ Backup enviado ao Drive: ${arquivoDrive.name} (id: ${arquivoDrive.id})`);
+
+    const { removidos } = await aplicarRetencao().catch((err) => {
+      console.warn("⚠️ Falha ao aplicar retenção de backups antigos no Drive:", err.message);
+      return { removidos: 0 };
+    });
+    if (removidos > 0) {
+      console.log(`🧹 ${removidos} backup(s) antigo(s) removido(s) pela política de retenção`);
+    }
+
+    console.log("🔢 Contando registros de todas as tabelas...");
+    const { contagens, total } = await contarRegistrosPorTabela();
+
+    const contagemAnterior = await buscarContagemUltimoBackupSucesso();
+    const tabelasDivergentes = compararComAnterior(contagens, contagemAnterior);
+    if (tabelasDivergentes.length > 0) {
+      console.warn("⚠️ Tabelas com queda relevante de registros vs. o backup anterior:", tabelasDivergentes);
+    }
+
+    const finalizadoEm = new Date();
+    const duracaoSegundos = (finalizadoEm - iniciadoEm) / 1000;
+
+    await registrarBackup({
+      iniciadoEm,
+      finalizadoEm,
+      duracaoSegundos,
+      status: "sucesso",
+      arquivo: nomeArquivo,
+      driveFileId: arquivoDrive.id,
+      tamanhoBytes,
+      contagemTabelas: contagens,
+      totalRegistros: total,
+      tabelasDivergentes,
+    });
+
+    return {
+      arquivo: nomeArquivo,
+      driveFileId: arquivoDrive.id,
+      tamanhoBytes,
+      duracaoSegundos,
+      totalRegistros: total,
+      tabelasDivergentes,
+    };
   } catch (err) {
-    console.error(`❌ Upload falhou, dump local mantido em ${caminhoTemp} para retry manual`);
+    const finalizadoEm = new Date();
+    const duracaoSegundos = (finalizadoEm - iniciadoEm) / 1000;
+
+    await registrarBackup({
+      iniciadoEm,
+      finalizadoEm,
+      duracaoSegundos,
+      status: "falha",
+      mensagemErro: err.message || String(err),
+    }).catch((logErr) => console.error("❌ Falha ao registrar log de backup:", logErr.message));
+
     throw err;
   }
-
-  fs.unlinkSync(caminhoTemp);
-  console.log(`✅ Backup enviado ao Drive: ${arquivoDrive.name} (id: ${arquivoDrive.id})`);
-
-  const { removidos } = await aplicarRetencao().catch((err) => {
-    console.warn("⚠️ Falha ao aplicar retenção de backups antigos no Drive:", err.message);
-    return { removidos: 0 };
-  });
-  if (removidos > 0) {
-    console.log(`🧹 ${removidos} backup(s) antigo(s) removido(s) pela política de retenção`);
-  }
-
-  return { arquivo: nomeArquivo, driveFileId: arquivoDrive.id, tamanhoBytes };
 }
 
 module.exports = {
